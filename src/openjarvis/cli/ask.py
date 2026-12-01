@@ -364,6 +364,15 @@ def _build_tools(
     return tools
 
 
+def _make_confirm_callback(yes: bool):
+    """Return a tool-confirmation callback: approve if ``yes``, prompt on a TTY, else deny."""
+    if yes:
+        return lambda prompt: True
+    if sys.stdin.isatty():
+        return lambda prompt: click.confirm(prompt, default=False, err=True)
+    return lambda prompt: False
+
+
 def _run_agent(
     agent_name: str,
     query_text: str,
@@ -377,6 +386,9 @@ def _run_agent(
     capability_policy=None,
     rate_limiter=None,
     memory_files_config=None,
+    *,
+    yes: bool = False,
+    no_context: bool = False,
 ):
     """Instantiate and run an agent, returning the AgentResult."""
     # Import agents to trigger registration
@@ -391,6 +403,7 @@ def _run_agent(
 
     agent_cls = AgentRegistry.get(agent_name)
     accepts_tools = getattr(agent_cls, "accepts_tools", False)
+    confirm_callback = _make_confirm_callback(yes)
 
     # Build tools — local registry tools + MCP server tools from config
     # (#461 — MCP tools were silently dropped because ask.py only used
@@ -440,7 +453,7 @@ def _run_agent(
                 capability_policy=capability_policy,
                 agent_id=getattr(agent_cls, "agent_id", agent_name),
                 interactive=True,
-                confirm_callback=lambda prompt: True,
+                confirm_callback=confirm_callback,
             )
             skill_manager = SkillManager(
                 bus,
@@ -478,7 +491,7 @@ def _run_agent(
         agent_kwargs["tools"] = tools
         agent_kwargs["max_turns"] = config.agent.max_turns
         agent_kwargs["interactive"] = True
-        agent_kwargs["confirm_callback"] = lambda prompt: True
+        agent_kwargs["confirm_callback"] = confirm_callback
         agent_kwargs["agent_id"] = agent_name
         if capability_policy is not None:
             agent_kwargs["capability_policy"] = capability_policy
@@ -534,7 +547,7 @@ def _run_agent(
     ctx = AgentContext()
 
     # Inject memory context into conversation if available
-    if config.agent.context_from_memory:
+    if not no_context and config.agent.context_from_memory:
         try:
             from openjarvis.tools.storage.context import ContextConfig, inject_context
 
@@ -726,6 +739,13 @@ def _print_profile(
     help="Disable memory context injection.",
 )
 @click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Auto-approve tools that require confirmation in agent mode.",
+)
+@click.option(
     "-a",
     "--agent",
     "agent_name",
@@ -810,6 +830,7 @@ def ask(
     output_json: bool,
     no_stream: bool,
     no_context: bool,
+    yes: bool,
     agent_name: str | None,
     tool_names: str | None,
     enable_profile: bool,
@@ -1107,6 +1128,8 @@ def ask(
                 capability_policy=sec.capability_policy,
                 rate_limiter=getattr(sec, "rate_limiter", None),
                 memory_files_config=effective_mf,
+                yes=yes,
+                no_context=no_context,
             )
         except EngineContextLengthError as exc:
             # Not a reachability problem — pointing the user at server/host

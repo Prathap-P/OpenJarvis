@@ -130,6 +130,7 @@ def agent_setup():
         ),
         patch.object(_ask_mod, "register_builtin_models"),
         patch.object(_ask_mod, "merge_discovered_models"),
+        patch.object(_ask_mod, "_make_confirm_callback", return_value=lambda prompt: True),
     ):
         yield _EngineSetup(engine=engine, config=config)
 
@@ -576,3 +577,78 @@ def test_ask_resolves_mcp_servers_file_against_config_dir(tmp_path, monkeypatch)
         )
 
     assert seen["config_dir"] == tmp_path
+
+
+def test_confirm_callback_denies_without_tty_or_yes(monkeypatch):
+    """Without --yes and without a TTY, confirmation-required tools are denied."""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    callback = _ask_mod._make_confirm_callback(False)
+
+    assert callback("Run dangerous tool?") is False
+
+
+def test_confirm_callback_approves_when_yes():
+    """With yes=True, confirmation-required tools are approved."""
+    callback = _ask_mod._make_confirm_callback(True)
+
+    assert callback("Run dangerous tool?") is True
+
+
+def test_yes_flag_is_forwarded_to_run_agent(runner, mock_setup):
+    """``jarvis ask --yes`` in agent mode passes yes=True to _run_agent."""
+    fake_result = AgentResult(content="ok", turns=1)
+    with patch.object(_ask_mod, "_run_agent", return_value=fake_result) as run_agent:
+        result = runner.invoke(cli, ["ask", "--agent", "simple", "--yes", "Hello"])
+
+    assert result.exit_code == 0
+    assert run_agent.call_args.kwargs["yes"] is True
+
+
+def test_yes_flag_defaults_to_false_in_run_agent(runner, mock_setup):
+    """Without --yes, _run_agent receives yes=False."""
+    fake_result = AgentResult(content="ok", turns=1)
+    with patch.object(_ask_mod, "_run_agent", return_value=fake_result) as run_agent:
+        result = runner.invoke(cli, ["ask", "--agent", "simple", "Hello"])
+
+    assert result.exit_code == 0
+    assert run_agent.call_args.kwargs["yes"] is False
+
+
+def _run_confirming_agent_with_memory(agent_setup, **kwargs):
+    """Run _run_agent with memory context enabled; return the patched inject_context mock."""
+    from openjarvis.core.events import EventBus
+
+    agent_setup.config.agent.context_from_memory = True
+    with (
+        patch.object(_ask_mod, "_get_memory_backend", return_value=MagicMock()),
+        patch.object(_ask_mod, "_get_memory_facts", return_value=[]),
+        patch("openjarvis.tools.storage.context.inject_context", return_value=[]) as inject,
+    ):
+        _ask_mod._run_agent(
+            "confirming_agent",
+            "hi",
+            agent_setup.engine,
+            "test-model",
+            ["dangerous"],
+            agent_setup.config,
+            EventBus(),
+            0.1,
+            32,
+            **kwargs,
+        )
+    return inject
+
+
+def test_run_agent_skips_memory_injection_when_no_context(agent_setup):
+    """no_context=True suppresses memory injection even if context_from_memory is true."""
+    inject = _run_confirming_agent_with_memory(agent_setup, no_context=True)
+
+    inject.assert_not_called()
+
+
+def test_run_agent_injects_memory_when_context_allowed(agent_setup):
+    """no_context=False with context_from_memory true still injects memory context."""
+    inject = _run_confirming_agent_with_memory(agent_setup, no_context=False)
+
+    inject.assert_called_once()
